@@ -1,6 +1,8 @@
 using NuGet.Common;
 using NuGet.Configuration;
+using NuGet.Frameworks;
 using NuGet.Packaging;
+using NuGet.Packaging.Core;
 using NuGet.Protocol;
 using NuGet.Protocol.Core.Types;
 using NuGet.Versioning;
@@ -10,19 +12,22 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.Loader;
 using System.Runtime.Versioning;
 using System.Threading;
 using System.Threading.Tasks;
-using TheTechIdea.Beep.Utilities;
-using TheTechIdea.Beep.Tools.PluginSystem;
 using TheTechIdea.Beep.Logger;
+using TheTechIdea.Beep.Tools.PluginSystem.Interfaces;
 
 namespace Beep.Nugget.Engine
 {
-    /// <summary>
-    /// Simple plugin interface for nugget components
-    /// </summary>
+    public class NuggetDependencyInfo
+    {
+        public string PackageId { get; set; }
+        public NuGetVersion Version { get; set; }
+        public List<NuggetDependencyInfo> Dependencies { get; set; } = new List<NuggetDependencyInfo>();
+        public string PackagePath { get; set; }
+    }
+    // ... (INuggetPlugin and LoadedNugget remain the same) ...
     public interface INuggetPlugin
     {
         string Id { get; }
@@ -33,10 +38,6 @@ namespace Beep.Nugget.Engine
         bool Start();
         bool Stop();
     }
-
-    /// <summary>
-    /// Information about a loaded nugget
-    /// </summary>
     public class LoadedNugget
     {
         public string PackageId { get; set; }
@@ -46,11 +47,6 @@ namespace Beep.Nugget.Engine
         public DateTime LoadedAt { get; set; } = DateTime.UtcNow;
         public bool IsActive { get; set; } = true;
     }
-
-    /// <summary>
-    /// Unified Nugget Manager - the main class for all nugget operations including downloading, loading, plugin management, and database catalog access
-    /// Integrated with SharedContextManager for true isolation and unloading
-    /// </summary>
     public class NuggetManager : IDisposable
     {
         #region Fields
@@ -58,14 +54,17 @@ namespace Beep.Nugget.Engine
         private readonly SourceCacheContext _sourceCacheContext;
         private readonly ILogger _logger;
         private readonly PackageSource _packageSource;
-        private readonly string _runtimeFramework;
+        private readonly NuGetFramework _runtimeFramework;
         private readonly DatabaseNuggetsCatalog _databaseCatalog;
-        private SharedContextManager _sharedContextManager; // Modified to allow setter
+        private ISharedContextManager _sharedContextManager;
+        private readonly string _companyName;
+        private readonly Dictionary<string, NuggetDependencyInfo> _dependencyGraph = new Dictionary<string, NuggetDependencyInfo>();
 
-        // Nugget definitions and tracking
+        /// <summary>
+        /// Gets the collection of nugget definitions.
+        /// </summary>
         public ObservableCollection<NuggetDefinition> Definitions { get; private set; }
 
-        // Assembly loading and plugin management - mapping between packageId and SharedContext nuggetId
         private readonly Dictionary<string, string> _packageToNuggetMapping = new();
         private readonly Dictionary<string, INuggetPlugin> _loadedPlugins = new();
         private bool _disposed = false;
@@ -78,20 +77,23 @@ namespace Beep.Nugget.Engine
         #endregion
 
         #region Constructor
-        public NuggetManager(string repositoryUrl = "https://api.nuget.org/v3/index.json", SharedContextManager sharedContextManager = null)
+        /// <summary>
+        /// Initializes a new instance of the <see cref="NuggetManager"/> class.
+        /// </summary>
+        /// <param name="sharedContextManager">The shared context manager for assembly isolation.</param>
+        /// <param name="repositoryUrl">The URL of the NuGet repository.</param>
+        /// <param name="companyName">The name of the company for package filtering.</param>
+        public NuggetManager(ISharedContextManager sharedContextManager, string repositoryUrl = "https://api.nuget.org/v3/index.json", string companyName = "TheTechIdea")
         {
             _repositoryUrl = repositoryUrl;
+            _companyName = companyName;
             _sourceCacheContext = new SourceCacheContext();
             _logger = NullLogger.Instance;
             _packageSource = new PackageSource(_repositoryUrl);
-            _runtimeFramework = GetRuntimeFramework();
+            _runtimeFramework = NuGetFramework.Parse(GetRuntimeFramework());
             Definitions = new ObservableCollection<NuggetDefinition>();
             _databaseCatalog = new DatabaseNuggetsCatalog();
-
-            // SharedContextManager is REQUIRED for NuggetManager to work properly
-            _sharedContextManager = sharedContextManager ?? throw new ArgumentNullException(nameof(sharedContextManager), "SharedContextManager is required for true assembly isolation and unloading");
-            
-            // Subscribe to SharedContextManager events for nugget lifecycle management
+            _sharedContextManager = sharedContextManager ?? throw new ArgumentNullException(nameof(sharedContextManager), "SharedContextManager is required.");
             _sharedContextManager.NuggetLoaded += OnSharedContextNuggetLoaded;
             _sharedContextManager.NuggetUnloaded += OnSharedContextNuggetUnloaded;
         }
@@ -99,59 +101,58 @@ namespace Beep.Nugget.Engine
 
         #region SharedContextManager Integration
         /// <summary>
-        /// Gets the integrated SharedContextManager instance
+        /// Gets the integrated SharedContextManager instance.
         /// </summary>
-        public SharedContextManager GetSharedContextManager() => _sharedContextManager;
+        public ISharedContextManager GetSharedContextManager()
+        {
+            return _sharedContextManager;
+        }
 
         /// <summary>
-        /// Replaces the current SharedContextManager with a new one
-        /// Unloads all current nuggets and resubscribes to events
+        /// Replaces the current SharedContextManager with a new one.
         /// </summary>
-        public void ReplaceSharedContextManager(SharedContextManager newSharedContextManager)
+        public void ReplaceSharedContextManager(ISharedContextManager newSharedContextManager)
         {
             if (newSharedContextManager == null)
+            {
                 throw new ArgumentNullException(nameof(newSharedContextManager));
+            }
 
-            // Unsubscribe from old manager
             if (_sharedContextManager != null)
             {
                 _sharedContextManager.NuggetLoaded -= OnSharedContextNuggetLoaded;
                 _sharedContextManager.NuggetUnloaded -= OnSharedContextNuggetUnloaded;
             }
 
-            // Clear current state
             _packageToNuggetMapping.Clear();
             _loadedPlugins.Clear();
 
-            // Set new manager and subscribe to events
             _sharedContextManager = newSharedContextManager;
             _sharedContextManager.NuggetLoaded += OnSharedContextNuggetLoaded;
             _sharedContextManager.NuggetUnloaded += OnSharedContextNuggetUnloaded;
         }
         #endregion
 
-        #region NuGet Package Operations (Download, Search, etc.
+        #region NuGet Package Operations
         /// <summary>
-        /// Searches for NuGet packages in the repository
+        /// Searches for NuGet packages in the repository.
         /// </summary>
         public async Task<IEnumerable<IPackageSearchMetadata>> SearchPackagesAsync(string searchTerm, int take = 10)
         {
             var repository = Repository.Factory.GetCoreV3(_repositoryUrl);
             var resource = await repository.GetResourceAsync<PackageSearchResource>();
             var searchFilter = new SearchFilter(includePrerelease: false);
-
             return await resource.SearchAsync(searchTerm, searchFilter, skip: 0, take: take, log: _logger, cancellationToken: CancellationToken.None);
         }
 
         /// <summary>
-        /// Downloads a NuGet package by ID and version
+        /// Downloads a NuGet package by ID and version and returns its dependencies.
         /// </summary>
-        public async Task<string> DownloadNuGetAsync(string packageId, string version = "latest")
+        public async Task<(string packagePath, IEnumerable<PackageDependency> dependencies, NuGetVersion version)> DownloadNuGetAsync(string packageId, string version = "latest")
         {
             try
             {
-                var isCompany = await IsCompanyPackage(packageId);
-                if (!isCompany)
+                if (!await IsCompanyPackage(packageId))
                 {
                     throw new InvalidOperationException($"Package {packageId} is not a valid company package.");
                 }
@@ -159,20 +160,18 @@ namespace Beep.Nugget.Engine
                 var repository = Repository.Factory.GetCoreV3(_repositoryUrl);
                 var resource = await repository.GetResourceAsync<FindPackageByIdResource>();
 
-                NuGetVersion nuGetVersion;
-                if (version.ToLower() == "latest")
+                var versions = await resource.GetAllVersionsAsync(packageId, _sourceCacheContext, _logger, CancellationToken.None);
+                NuGetVersion nuGetVersion = (version.ToLower() == "latest")
+                    ? versions.Max()
+                    : NuGetVersion.Parse(version);
+
+                if (nuGetVersion == null)
                 {
-                    var versions = await resource.GetAllVersionsAsync(packageId, _sourceCacheContext, _logger, CancellationToken.None);
-                    nuGetVersion = versions.Max();
-                }
-                else
-                {
-                    nuGetVersion = NuGetVersion.Parse(version);
+                    throw new Exception($"Could not find version '{version}' for package {packageId}.");
                 }
 
                 var tempFolder = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
                 Directory.CreateDirectory(tempFolder);
-
                 var packagePath = Path.Combine(tempFolder, $"{packageId}.{nuGetVersion}.nupkg");
 
                 using (var packageStream = new FileStream(packagePath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -182,9 +181,20 @@ namespace Beep.Nugget.Engine
                         throw new Exception($"Failed to download the NuGet package: {packageId} (v{nuGetVersion})");
                     }
                 }
-
                 _logger.LogInformation($"Successfully downloaded package: {packageId} (v{nuGetVersion})");
-                return packagePath;
+
+                using var packageReader = new PackageArchiveReader(packagePath);
+                var nuspecReader = await packageReader.GetNuspecReaderAsync(CancellationToken.None);
+                var dependencyGroup = new FrameworkReducer().GetNearest(
+                    _runtimeFramework,
+                    nuspecReader.GetDependencyGroups().Select(dg => dg.TargetFramework)
+                );
+
+                var dependencies = nuspecReader.GetDependencyGroups()
+                    .FirstOrDefault(dg => dg.TargetFramework.Equals(dependencyGroup))
+                    ?.Packages ?? Enumerable.Empty<PackageDependency>();
+
+                return (packagePath, dependencies, nuGetVersion);
             }
             catch (Exception ex)
             {
@@ -192,36 +202,74 @@ namespace Beep.Nugget.Engine
                 throw;
             }
         }
-
-        /// <summary>
-        /// Downloads and loads a nugget package with plugin discovery
-        /// </summary>
-        public async Task<LoadedNugget> InstallAndLoadNuggetAsync(string packageId, string version = "latest")
+        private async Task<NuggetDependencyInfo> DownloadNuggetWithDependenciesAsync(string packageId, string version, Dictionary<string, NuggetDependencyInfo> downloadedPackages)
         {
-            // First download the package
-            var packagePath = await DownloadNuGetAsync(packageId, version);
+            if (downloadedPackages.TryGetValue(packageId, out var existingNode))
+            {
+                return existingNode;
+            }
 
-            // Then load it with plugin discovery
-            return await LoadNuggetAsync(packagePath, packageId);
+            var (packagePath, dependencies, nuGetVersion) = await DownloadNuGetAsync(packageId, version);
+
+            var dependencyInfo = new NuggetDependencyInfo
+            {
+                PackageId = packageId,
+                Version = nuGetVersion,
+                PackagePath = packagePath
+            };
+
+            downloadedPackages[packageId] = dependencyInfo;
+
+            foreach (var dependency in dependencies)
+            {
+                var dependencyVersion = dependency.VersionRange.MinVersion.ToNormalizedString();
+                var dependencyNode = await DownloadNuggetWithDependenciesAsync(dependency.Id, dependencyVersion, downloadedPackages);
+                dependencyInfo.Dependencies.Add(dependencyNode);
+            }
+
+            return dependencyInfo;
         }
 
         /// <summary>
-        /// Retrieves company nuggets from the repository
+        /// Downloads and loads a nugget package with plugin discovery.
+        /// </summary>
+        public async Task<LoadedNugget> InstallAndLoadNuggetAsync(string packageId, string version = "latest")
+        {
+            var downloadedPackages = new Dictionary<string, NuggetDependencyInfo>();
+            var dependencyRoot = await DownloadNuggetWithDependenciesAsync(packageId, version, downloadedPackages);
+
+            _dependencyGraph[packageId] = dependencyRoot;
+
+            var allPackagePaths = new List<string>();
+            GetAllPackagePaths(dependencyRoot, allPackagePaths);
+
+            return await LoadNuggetAsync(allPackagePaths, packageId);
+        }
+
+        private void GetAllPackagePaths(NuggetDependencyInfo node, List<string> allPackagePaths)
+        {
+            if (node == null) return;
+            allPackagePaths.Add(node.PackagePath);
+            foreach (var dependency in node.Dependencies)
+            {
+                GetAllPackagePaths(dependency, allPackagePaths);
+            }
+        }
+        /// <summary>
+        /// Retrieves company nuggets from the repository.
         /// </summary>
         public async Task RetrieveCompanyNuggetsAsync(string projectPath, string searchTerm = "")
         {
             var repository = Repository.Factory.GetCoreV3(_repositoryUrl);
             var resource = await repository.GetResourceAsync<PackageSearchResource>();
             var searchFilter = new SearchFilter(includePrerelease: false);
-
             var results = await resource.SearchAsync(searchTerm, searchFilter, 0, 50, _logger, CancellationToken.None);
 
             foreach (var package in results)
             {
-                var isCompanyPackage = await IsCompanyPackage(package.Identity.Id);
-                if (isCompanyPackage)
+                if (await IsCompanyPackage(package.Identity.Id))
                 {
-                    var nuggetDefinition = new NuggetDefinition
+                    Definitions.Add(new NuggetDefinition
                     {
                         NuggetName = package.Identity.Id,
                         Name = package.Title,
@@ -229,8 +277,7 @@ namespace Beep.Nugget.Engine
                         Version = package.Identity.Version.ToString(),
                         Author = package.Authors,
                         Installed = IsPackageInstalledInProjectAssetsJson(projectPath, package.Identity.Id, package.Identity.Version.ToString())
-                    };
-                    Definitions.Add(nuggetDefinition);
+                    });
                 }
             }
         }
@@ -238,186 +285,156 @@ namespace Beep.Nugget.Engine
 
         #region Assembly Loading and Plugin Management
         /// <summary>
-        /// Loads a nugget package and discovers plugins using SharedContextManager exclusively
+        /// Loads a nugget package and discovers plugins.
         /// </summary>
-        public async Task<LoadedNugget> LoadNuggetAsync(string packagePath, string packageId)
+        public async Task<LoadedNugget> LoadNuggetAsync(IEnumerable<string> packagePaths, string packageId)
         {
-            if (string.IsNullOrEmpty(packagePath))
-                throw new ArgumentException("Package path cannot be null or empty", nameof(packagePath));
-
+            if (packagePaths == null || !packagePaths.Any())
+            {
+                throw new ArgumentException("Package paths cannot be null or empty.", nameof(packagePaths));
+            }
             if (string.IsNullOrEmpty(packageId))
-                throw new ArgumentException("Package ID cannot be null or empty", nameof(packageId));
-
-            // Check if already loaded
+            {
+                throw new ArgumentException("Package ID cannot be null or empty.", nameof(packageId));
+            }
             if (_packageToNuggetMapping.ContainsKey(packageId))
+            {
                 throw new InvalidOperationException($"Nugget '{packageId}' is already loaded.");
+            }
 
+            var extractPath = Path.Combine(Path.GetTempPath(), $"{packageId}_{Guid.NewGuid()}");
             try
             {
-                var extractPath = Path.Combine(Path.GetTempPath(), $"{packageId}_{Guid.NewGuid()}");
                 Directory.CreateDirectory(extractPath);
-
-                // Extract package files
-                await ExtractPackageFiles(packagePath, extractPath);
-
-                var libFolderPath = Path.Combine(extractPath, "lib");
-                if (!Directory.Exists(libFolderPath))
+                foreach (var packagePath in packagePaths)
                 {
-                    throw new DirectoryNotFoundException($"The package '{packageId}' does not contain a 'lib' folder.");
+                    await ExtractPackageFiles(packagePath, extractPath);
                 }
 
-                // Find compatible framework
-                var frameworkFolders = Directory.GetDirectories(libFolderPath).Select(Path.GetFileName).ToArray();
-                var compatibleFrameworkFolder = GetNuGetCompatibleFramework(libFolderPath, frameworkFolders);
-
-                if (compatibleFrameworkFolder == null)
+                var assemblyPaths = Directory.GetFiles(extractPath, "*.dll", SearchOption.AllDirectories);
+                if (!assemblyPaths.Any())
                 {
-                    throw new Exception($"No compatible framework found for '{_runtimeFramework}' in nugget '{packageId}'.");
+                    throw new FileNotFoundException($"No assemblies found in the extracted package folders for nugget '{packageId}'.");
                 }
 
-                var assemblyFiles = Directory.GetFiles(compatibleFrameworkFolder, "*.dll");
-                if (!assemblyFiles.Any())
-                {
-                    throw new FileNotFoundException($"No assemblies found in the compatible framework folder for nugget '{packageId}'.");
-                }
-
-                // Generate nugget ID for SharedContextManager
                 var nuggetId = $"NuggetManager_{packageId}_{DateTime.UtcNow.Ticks}";
-                
-                // Use SharedContextManager exclusively - no fallback!
-                var loadMethod = _sharedContextManager.GetType().GetMethod("LoadNuggetAsync");
-                var loadTask = loadMethod?.Invoke(_sharedContextManager, new object[] { compatibleFrameworkFolder, nuggetId });
-                
-                if (loadTask is Task task)
+                var nuggetInfo = await _sharedContextManager.LoadNuggetAsync(extractPath, nuggetId);
+
+                if (nuggetInfo != null)
                 {
-                    await task;
-                    var nuggetInfoProp = task.GetType().GetProperty("Result");
-                    var nuggetInfo = nuggetInfoProp?.GetValue(task);
-                    
-                    if (nuggetInfo != null)
+                    _packageToNuggetMapping[packageId] = nuggetId;
+                    _ = Task.Run(() => CleanupExtractedFiles(extractPath));
+
+                    var loadedNugget = new LoadedNugget
                     {
-                        var assembliesProp = nuggetInfo.GetType().GetProperty("LoadedAssemblies");
-                        var loadedAssemblies = assembliesProp?.GetValue(nuggetInfo) as List<Assembly> ?? new List<Assembly>();
-                        
-                        // Store mapping for future reference
-                        _packageToNuggetMapping[packageId] = nuggetId;
-                        
-                        // Events will be handled by OnSharedContextNuggetLoaded
-                        // Schedule cleanup of extracted files
-                        _ = Task.Run(async () => await CleanupExtractedFiles(extractPath));
-                        
-                        // Create LoadedNugget with data from SharedContextManager
-                        var loadedNugget = new LoadedNugget
-                        {
-                            PackageId = packageId,
-                            PackagePath = packagePath,
-                            Assemblies = loadedAssemblies,
-                            LoadedAt = DateTime.UtcNow,
-                            IsActive = true
-                        };
+                        PackageId = packageId,
+                        PackagePath = string.Join(";", packagePaths),
+                        Assemblies = nuggetInfo.LoadedAssemblies,
+                        LoadedAt = DateTime.UtcNow,
+                        IsActive = true,
+                        Plugins = DiscoverNuggetPluginsFromAssemblies(nuggetInfo.LoadedAssemblies, nuggetId)
+                    };
 
-                        // Discover INuggetPlugin instances using SharedContextManager
-                        var nuggetPlugins = DiscoverNuggetPluginsFromAssemblies(loadedAssemblies, nuggetId);
-                        loadedNugget.Plugins.AddRange(nuggetPlugins);
-
-                        // Update tracking
-                        foreach (var plugin in nuggetPlugins)
-                        {
-                            _loadedPlugins[plugin.Id] = plugin;
-                        }
-
-                        // Update definition as installed
-                        var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
-                        if (definition != null)
-                        {
-                            definition.Installed = true;
-                        }
-
-                        NuggetLoaded?.Invoke(this, loadedNugget);
-                        return loadedNugget;
+                    foreach (var plugin in loadedNugget.Plugins)
+                    {
+                        _loadedPlugins[plugin.Id] = plugin;
                     }
+                    var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
+                    if (definition != null)
+                    {
+                        definition.Installed = true;
+                    }
+
+                    NuggetLoaded?.Invoke(this, loadedNugget);
+                    return loadedNugget;
                 }
-                
-                throw new Exception($"SharedContextManager failed to load nugget '{packageId}'");
+                throw new Exception($"SharedContextManager failed to load nugget '{packageId}'.");
             }
             catch (Exception ex)
             {
                 NuggetError?.Invoke(this, (packageId, ex));
+                if (Directory.Exists(extractPath))
+                {
+                    Directory.Delete(extractPath, true);
+                }
                 throw;
             }
         }
 
-        /// <summary>
-        /// Reloads an already loaded nugget
-        /// </summary>
-        private async Task<LoadedNugget> ReloadNuggetAsync(string packageId)
+        private bool IsDependency(NuggetDependencyInfo node, string targetPackageId)
         {
-            // Unload the existing nugget
-            UnloadNugget(packageId);
+            if (node == null)
+            {
+                return false;
+            }
 
-            // Get the package metadata from the repository
-            var repository = Repository.Factory.GetCoreV3(_repositoryUrl);
-            var resource = await repository.GetResourceAsync<PackageMetadataResource>();
-            var metadata = await resource.GetMetadataAsync(packageId, includePrerelease: false, includeUnlisted: false, _sourceCacheContext, _logger, CancellationToken.None);
-
-            // Get the latest version if available
-            var version = metadata.OrderByDescending(m => m.Identity.Version).FirstOrDefault()?.Identity.Version.ToString();
-
-            // Re-download and load the nugget
-            return await InstallAndLoadNuggetAsync(packageId, version);
+            foreach (var dependency in node.Dependencies)
+            {
+                if (dependency.PackageId.Equals(targetPackageId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                if (IsDependency(dependency, targetPackageId))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>
-        /// Unloads a nugget using SharedContextManager exclusively
+        /// Unloads a nugget.
         /// </summary>
         public bool UnloadNugget(string packageId)
         {
+            foreach (var entry in _dependencyGraph)
+            {
+                if (entry.Key.Equals(packageId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (IsDependency(entry.Value, packageId))
+                {
+                    _logger.LogWarning($"Cannot unload nugget '{packageId}' because it is a dependency of '{entry.Key}'.");
+                    return false;
+                }
+            }
+
             if (!_packageToNuggetMapping.TryGetValue(packageId, out var nuggetId))
             {
-                Console.WriteLine($"Cannot unload nugget '{packageId}' - not found in tracking");
+                _logger.LogWarning($"Cannot unload nugget '{packageId}' - not found in tracking.");
                 return false;
             }
 
             try
             {
-                // Stop nugget plugins first
-                var pluginsToStop = _loadedPlugins.Where(kvp => kvp.Value.Id.StartsWith(nuggetId)).ToList();
-                foreach (var plugin in pluginsToStop)
+                foreach (var plugin in _loadedPlugins.Where(kvp => kvp.Key.StartsWith(nuggetId)).Select(kvp => kvp.Value).ToList())
                 {
                     try
                     {
-                        plugin.Value.Stop();
-                        _loadedPlugins.Remove(plugin.Key);
+                        plugin.Stop();
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"Error stopping nugget plugin {plugin.Value.Id}: {ex.Message}");
+                        _logger.LogError($"Error stopping nugget plugin {plugin.Id}: {ex.Message}");
                     }
                 }
 
-                // Use SharedContextManager to unload
-                var unloadMethod = _sharedContextManager.GetType().GetMethod("UnloadNugget", new[] { typeof(string) });
-                var result = unloadMethod?.Invoke(_sharedContextManager, new object[] { nuggetId });
-                
-                if (result is bool success && success)
+                if (_sharedContextManager.UnloadNugget(nuggetId))
                 {
                     _packageToNuggetMapping.Remove(packageId);
-                    
-                    // Update definition as not installed
+                    _dependencyGraph.Remove(packageId);
                     var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
                     if (definition != null)
                     {
                         definition.Installed = false;
                     }
-
-                    // Event will be handled by OnSharedContextNuggetUnloaded
                     return true;
                 }
-                else
-                {
-                    Console.WriteLine($"SharedContextManager failed to unload nugget '{nuggetId}'");
-                    return false;
-                }
+
+                _logger.LogWarning($"SharedContextManager failed to unload nugget '{nuggetId}'.");
+                return false;
             }
             catch (Exception ex)
             {
@@ -427,80 +444,33 @@ namespace Beep.Nugget.Engine
         }
 
         /// <summary>
-        /// Gets all loaded nuggets from SharedContextManager
+        /// Gets all loaded nuggets.
         /// </summary>
         public IEnumerable<LoadedNugget> GetLoadedNuggets()
         {
-            var loadedNuggets = new List<LoadedNugget>();
-
             try
             {
-                // Use SharedContextManager to get loaded nuggets
-                var getLoadedNuggetsMethod = _sharedContextManager.GetType().GetMethod("GetLoadedNuggets");
-                var nuggetInfos = getLoadedNuggetsMethod?.Invoke(_sharedContextManager, null) as IEnumerable<object>;
-                
-                if (nuggetInfos != null)
-                {
-                    foreach (var nuggetInfo in nuggetInfos)
+                return _sharedContextManager.GetLoadedNuggets()
+                    .Where(nuggetInfo => nuggetInfo.IsActive)
+                    .Select(nuggetInfo => new LoadedNugget
                     {
-                        try
-                        {
-                            var idProp = nuggetInfo.GetType().GetProperty("Id");
-                            var nameProp = nuggetInfo.GetType().GetProperty("Name");
-                            var assembliesProp = nuggetInfo.GetType().GetProperty("LoadedAssemblies");
-                            var loadedAtProp = nuggetInfo.GetType().GetProperty("LoadedAt");
-                            var isActiveProp = nuggetInfo.GetType().GetProperty("IsActive");
-                            var sourcePathProp = nuggetInfo.GetType().GetProperty("SourcePath");
-
-                            var nuggetId = idProp?.GetValue(nuggetInfo)?.ToString();
-                            var nuggetName = nameProp?.GetValue(nuggetInfo)?.ToString();
-                            var assemblies = assembliesProp?.GetValue(nuggetInfo) as List<Assembly> ?? new List<Assembly>();
-                            var loadedAt = loadedAtProp?.GetValue(nuggetInfo) is DateTime dt ? dt : DateTime.UtcNow;
-                            var isActive = isActiveProp?.GetValue(nuggetInfo) is bool active && active;
-                            var sourcePath = sourcePathProp?.GetValue(nuggetInfo)?.ToString();
-
-                            if (!string.IsNullOrEmpty(nuggetId) && isActive)
-                            {
-                                // Find corresponding package ID
-                                var packageId = _packageToNuggetMapping.FirstOrDefault(kvp => kvp.Value == nuggetId).Key;
-                                if (string.IsNullOrEmpty(packageId))
-                                {
-                                    packageId = nuggetName; // Fallback to nugget name
-                                }
-
-                                var loadedNugget = new LoadedNugget
-                                {
-                                    PackageId = packageId,
-                                    PackagePath = sourcePath,
-                                    Assemblies = assemblies,
-                                    LoadedAt = loadedAt,
-                                    IsActive = isActive
-                                };
-
-                                // Add nugget plugins
-                                var plugins = _loadedPlugins.Where(p => p.Value.Id.StartsWith(nuggetId)).Select(p => p.Value).ToList();
-                                loadedNugget.Plugins.AddRange(plugins);
-
-                                loadedNuggets.Add(loadedNugget);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine($"Error processing nugget info: {ex.Message}");
-                        }
-                    }
-                }
+                        PackageId = _packageToNuggetMapping.FirstOrDefault(kvp => kvp.Value == nuggetInfo.Id).Key ?? nuggetInfo.Name,
+                        PackagePath = nuggetInfo.SourcePath,
+                        Assemblies = nuggetInfo.LoadedAssemblies,
+                        LoadedAt = nuggetInfo.LoadedAt,
+                        IsActive = nuggetInfo.IsActive,
+                        Plugins = _loadedPlugins.Where(p => p.Key.StartsWith(nuggetInfo.Id)).Select(p => p.Value).ToList()
+                    }).ToList();
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Error getting loaded nuggets from SharedContextManager: {ex.Message}");
+                _logger.LogError($"Error getting loaded nuggets: {ex.Message}");
+                return Enumerable.Empty<LoadedNugget>();
             }
-
-            return loadedNuggets;
         }
 
         /// <summary>
-        /// Gets all discovered plugins
+        /// Gets all discovered plugins.
         /// </summary>
         public IEnumerable<INuggetPlugin> GetPlugins()
         {
@@ -508,7 +478,7 @@ namespace Beep.Nugget.Engine
         }
 
         /// <summary>
-        /// Gets plugins of a specific type
+        /// Gets plugins of a specific type.
         /// </summary>
         public IEnumerable<T> GetPlugins<T>() where T : class, INuggetPlugin
         {
@@ -516,7 +486,7 @@ namespace Beep.Nugget.Engine
         }
 
         /// <summary>
-        /// Gets a specific plugin by ID
+        /// Gets a specific plugin by ID.
         /// </summary>
         public INuggetPlugin GetPlugin(string id)
         {
@@ -526,143 +496,66 @@ namespace Beep.Nugget.Engine
 
         #region Database Catalog Operations
         /// <summary>
-        /// Gets the database nuggets catalog
+        /// Gets the database nuggets catalog.
         /// </summary>
-        public DatabaseNuggetsCatalog GetDatabaseCatalog() => _databaseCatalog;
+        public DatabaseNuggetsCatalog GetDatabaseCatalog()
+        {
+            return _databaseCatalog;
+        }
 
         /// <summary>
-        /// Gets all built-in database nuggets
+        /// Gets all built-in database nuggets.
         /// </summary>
         public List<DatabaseNuggetDefinition> GetBuiltInDatabaseNuggets()
         {
             return _databaseCatalog.GetAllDatabaseNuggets().ToList();
         }
-
-        /// <summary>
-        /// Gets database nuggets by category
-        /// </summary>
-        public List<DatabaseNuggetDefinition> GetDatabaseNuggetsByCategory(DatasourceCategory category)
-        {
-            return _databaseCatalog.GetDatabaseNuggetsByCategory(category);
-        }
-
-        /// <summary>
-        /// Searches database nuggets
-        /// </summary>
-        public List<DatabaseNuggetDefinition> SearchDatabaseNuggets(string searchTerm)
-        {
-            return _databaseCatalog.SearchDatabaseNuggets(searchTerm);
-        }
-
-        /// <summary>
-        /// Gets popular database nuggets
-        /// </summary>
-        public List<DatabaseNuggetDefinition> GetPopularDatabaseNuggets()
-        {
-            return _databaseCatalog.GetPopularDatabaseNuggets();
-        }
-
-        /// <summary>
-        /// Gets cloud database nuggets
-        /// </summary>
-        public List<DatabaseNuggetDefinition> GetCloudDatabaseNuggets()
-        {
-            return _databaseCatalog.GetCloudDatabaseNuggets();
-        }
-
-        /// <summary>
-        /// Gets NoSQL database nuggets
-        /// </summary>
-        public List<DatabaseNuggetDefinition> GetNoSQLDatabaseNuggets()
-        {
-            return _databaseCatalog.GetNoSQLDatabaseNuggets();
-        }
-
-        /// <summary>
-        /// Gets relational database nuggets
-        /// </summary>
-        public List<DatabaseNuggetDefinition> GetRelationalDatabaseNuggets()
-        {
-            return _databaseCatalog.GetRelationalDatabaseNuggets();
-        }
-
-        /// <summary>
-        /// Gets connection string template for a database type
-        /// </summary>
-        public string GetConnectionStringTemplate(DataSourceType databaseType)
-        {
-            return _databaseCatalog.GetConnectionStringTemplate(databaseType);
-        }
-
-        /// <summary>
-        /// Gets default port for a database type
-        /// </summary>
-        public int GetDefaultPort(DataSourceType databaseType)
-        {
-            return _databaseCatalog.GetDefaultPort(databaseType);
-        }
-
-        /// <summary>
-        /// Gets required driver packages for a database type
-        /// </summary>
-        public List<string> GetRequiredDriverPackages(DataSourceType databaseType)
-        {
-            return _databaseCatalog.GetRequiredDriverPackages(databaseType);
-        }
         #endregion
 
         #region Utility Methods
         /// <summary>
-        /// Gets all nuggets (online + database catalog)
+        /// Gets all nuggets (online + database catalog).
         /// </summary>
         public async Task<List<NuggetDefinition>> GetAllNuggetsAsync(bool includeBuiltInDatabases = true)
         {
-            var allNuggets = new List<NuggetDefinition>();
-            allNuggets.AddRange(Definitions);
-
+            var allNuggets = new List<NuggetDefinition>(Definitions);
             if (includeBuiltInDatabases)
             {
-                var databaseNuggets = GetBuiltInDatabaseNuggets();
-                allNuggets.AddRange(databaseNuggets.Cast<NuggetDefinition>());
+                allNuggets.AddRange(GetBuiltInDatabaseNuggets().Cast<NuggetDefinition>());
             }
-
             return allNuggets;
         }
 
         /// <summary>
-        /// Checks if a package is installed in project assets
+        /// Checks if a package is installed in project assets.
         /// </summary>
         public bool IsPackageInstalledInProjectAssetsJson(string projectDir, string packageId, string version)
         {
             string assetsFilePath = Path.Combine(projectDir, "obj", "project.assets.json");
-            if (!File.Exists(assetsFilePath)) return false;
-
-            try
+            if (!File.Exists(assetsFilePath))
             {
-                var assetsFileContent = File.ReadAllText(assetsFilePath);
-                var assets = System.Text.Json.JsonDocument.Parse(assetsFileContent);
-
-                if (assets.RootElement.TryGetProperty("libraries", out var libraries))
-                {
-                    foreach (var dependency in libraries.EnumerateObject())
-                    {
-                        if (dependency.Name.StartsWith(packageId, StringComparison.OrdinalIgnoreCase) &&
-                            dependency.Value.TryGetProperty("version", out var versionProperty) &&
-                            versionProperty.GetString() == version)
-                        {
-                            return true;
-                        }
-                    }
-                }
                 return false;
             }
-            catch { return false; }
+            try
+            {
+                var assets = System.Text.Json.JsonDocument.Parse(File.ReadAllText(assetsFilePath));
+                return assets.RootElement.TryGetProperty("libraries", out var libraries) &&
+                       libraries.EnumerateObject().Any(dep => dep.Name.StartsWith(packageId, StringComparison.OrdinalIgnoreCase) &&
+                                                             dep.Value.TryGetProperty("version", out var v) && v.GetString() == version);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
-        /// Gets simple package names for backward compatibility
+        /// Gets simple package names for backward compatibility.
         /// </summary>
-        public IEnumerable<string> GetLoadedNuggetNames() => _packageToNuggetMapping.Keys.ToList();
+        public IEnumerable<string> GetLoadedNuggetNames()
+        {
+            return _packageToNuggetMapping.Keys.ToList();
+        }
         #endregion
 
         #region Private Helper Methods
@@ -671,61 +564,22 @@ namespace Beep.Nugget.Engine
             var repository = Repository.Factory.GetCoreV3(_repositoryUrl);
             var resource = await repository.GetResourceAsync<PackageMetadataResource>();
             var metadata = await resource.GetMetadataAsync(packageId, includePrerelease: false, includeUnlisted: false, _sourceCacheContext, _logger, CancellationToken.None);
-            return metadata.Any(m => m.Authors.Contains("TheTechIdea", StringComparison.OrdinalIgnoreCase));
+            return metadata.Any(m => m.Authors.Contains(_companyName, StringComparison.OrdinalIgnoreCase));
         }
 
         private async Task ExtractPackageFiles(string packagePath, string extractPath)
         {
             using var packageReader = new PackageArchiveReader(packagePath);
-            var files = await packageReader.GetFilesAsync(CancellationToken.None);
-
-            foreach (var file in files)
+            foreach (var file in await packageReader.GetFilesAsync(CancellationToken.None))
             {
-                var destinationPath = Path.Combine(extractPath, file);
-                var destinationDir = Path.GetDirectoryName(destinationPath);
-
-                if (!string.IsNullOrEmpty(destinationDir))
+                var dest = Path.Combine(extractPath, file);
+                var destDir = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(destDir))
                 {
-                    Directory.CreateDirectory(destinationDir);
+                    Directory.CreateDirectory(destDir);
                 }
-
-                packageReader.ExtractFile(file, destinationPath, new NuGet.Common.NullLogger());
+                packageReader.ExtractFile(file, dest, new NullLogger());
             }
-        }
-
-        private IEnumerable<INuggetPlugin> DiscoverPlugins(IEnumerable<Assembly> assemblies)
-        {
-            var plugins = new List<INuggetPlugin>();
-
-            foreach (var assembly in assemblies)
-            {
-                try
-                {
-                    var pluginTypes = assembly.GetTypes()
-                        .Where(type => typeof(INuggetPlugin).IsAssignableFrom(type))
-                        .Where(type => !type.IsInterface && !type.IsAbstract)
-                        .ToList();
-
-                    foreach (var pluginType in pluginTypes)
-                    {
-                        try
-                        {
-                            var plugin = (INuggetPlugin)Activator.CreateInstance(pluginType);
-                            plugins.Add(plugin);
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine($"Failed to create plugin instance {pluginType.FullName}: {ex.Message}");
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"Failed to scan assembly for plugins {assembly.FullName}: {ex.Message}");
-                }
-            }
-
-            return plugins;
         }
 
         private async Task CleanupExtractedFiles(string extractPath)
@@ -737,7 +591,6 @@ namespace Beep.Nugget.Engine
                     await Task.Delay(100);
                     GC.Collect();
                     GC.WaitForPendingFinalizers();
-                    
                     if (Directory.Exists(extractPath))
                     {
                         Directory.Delete(extractPath, true);
@@ -748,7 +601,7 @@ namespace Beep.Nugget.Engine
                 {
                     await Task.Delay(200);
                 }
-                catch (Exception)
+                catch
                 {
                     break;
                 }
@@ -757,45 +610,19 @@ namespace Beep.Nugget.Engine
 
         private string GetRuntimeFramework()
         {
-            return Assembly.GetEntryAssembly()?
-                .GetCustomAttribute<TargetFrameworkAttribute>()?
-                .FrameworkName ?? throw new Exception("Unable to determine the runtime framework.");
+            return Assembly.GetEntryAssembly()?.GetCustomAttribute<TargetFrameworkAttribute>()?.FrameworkName ??
+                   throw new Exception("Unable to determine the runtime framework.");
         }
 
         private string GetNuGetCompatibleFramework(string libFolderPath, string[] availableFrameworks)
         {
-            var runtimeVersion = ExtractFrameworkVersion(_runtimeFramework);
+            var reducer = new FrameworkReducer();
+            var compatibleFramework = reducer.GetNearest(
+                _runtimeFramework,
+                availableFrameworks.Select(f => NuGetFramework.Parse(f))
+            );
 
-            var compatibleFramework = availableFrameworks
-                .Select(f => new { Framework = f, Version = ExtractFrameworkVersion(f) })
-                .Where(f => f.Version <= runtimeVersion)
-                .OrderByDescending(f => f.Version)
-                .FirstOrDefault();
-
-            if (compatibleFramework != null)
-            {
-                return Path.Combine(libFolderPath, compatibleFramework.Framework);
-            }
-
-            if (availableFrameworks.Length > 0)
-            {
-                return Path.Combine(libFolderPath, availableFrameworks[0]);
-            }
-
-            return null;
-        }
-
-        private int ExtractFrameworkVersion(string frameworkName)
-        {
-            if (frameworkName.Contains("net"))
-            {
-                var versionPart = frameworkName.Replace("net", "").Replace(".", "");
-                if (int.TryParse(versionPart, out int version))
-                {
-                    return version;
-                }
-            }
-            throw new Exception($"Unable to parse framework version from {frameworkName}");
+            return compatibleFramework != null ? Path.Combine(libFolderPath, compatibleFramework.GetShortFolderName()) : null;
         }
         #endregion
 
@@ -810,13 +637,9 @@ namespace Beep.Nugget.Engine
         {
             if (!_disposed && disposing)
             {
-                // Unsubscribe from SharedContextManager events
                 _sharedContextManager.NuggetLoaded -= OnSharedContextNuggetLoaded;
                 _sharedContextManager.NuggetUnloaded -= OnSharedContextNuggetUnloaded;
-
-                // Unload all packages using SharedContextManager
-                var loadedPackageIds = _packageToNuggetMapping.Keys.ToList();
-                foreach (var packageId in loadedPackageIds)
+                foreach (var packageId in _packageToNuggetMapping.Keys.ToList())
                 {
                     try
                     {
@@ -824,10 +647,9 @@ namespace Beep.Nugget.Engine
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine($"Error unloading nugget {packageId} during disposal: {ex.Message}");
+                        _logger.LogError($"Error unloading nugget {packageId} during disposal: {ex.Message}");
                     }
                 }
-
                 _sourceCacheContext?.Dispose();
                 _disposed = true;
             }
@@ -835,166 +657,91 @@ namespace Beep.Nugget.Engine
         #endregion
 
         #region Event Handlers
-        /// <summary>
-        /// Handles SharedContextManager nugget loaded events
-        /// </summary>
-        private void OnSharedContextNuggetLoaded(object sender, object eventArgs)
+        private void OnSharedContextNuggetLoaded(object sender, INuggetEventArgs e)
         {
-            // Use reflection to access NuggetEventArgs properties since they're in different project
-            var nuggetInfoProp = eventArgs.GetType().GetProperty("NuggetInfo");
-            var nuggetInfo = nuggetInfoProp?.GetValue(eventArgs);
-            
-            if (nuggetInfo != null)
+            var nuggetInfo = e.NuggetInfo;
+            if (nuggetInfo == null || string.IsNullOrEmpty(nuggetInfo.Id))
             {
-                var idProp = nuggetInfo.GetType().GetProperty("Id");
-                var nameProp = nuggetInfo.GetType().GetProperty("Name");
-                var assembliesProp = nuggetInfo.GetType().GetProperty("LoadedAssemblies");
-                var loadedAtProp = nuggetInfo.GetType().GetProperty("LoadedAt");
-                var isActiveProp = nuggetInfo.GetType().GetProperty("IsActive");
-                var sourcePathProp = nuggetInfo.GetType().GetProperty("SourcePath");
-
-                var nuggetId = idProp?.GetValue(nuggetInfo)?.ToString();
-                var nuggetName = nameProp?.GetValue(nuggetInfo)?.ToString();
-                var assemblies = assembliesProp?.GetValue(nuggetInfo) as List<Assembly> ?? new List<Assembly>();
-                var loadedAt = loadedAtProp?.GetValue(nuggetInfo) is DateTime dt ? dt : DateTime.UtcNow;
-                var isActive = isActiveProp?.GetValue(nuggetInfo) is bool active && active;
-                var sourcePath = sourcePathProp?.GetValue(nuggetInfo)?.ToString();
-
-                if (!string.IsNullOrEmpty(nuggetId))
-                {
-                    // Find corresponding package ID from mapping
-                    var packageId = _packageToNuggetMapping.FirstOrDefault(kvp => kvp.Value == nuggetId).Key;
-                    if (string.IsNullOrEmpty(packageId))
-                    {
-                        packageId = nuggetName; // Fallback to nugget name
-                    }
-
-                    // Create LoadedNugget for the event
-                    var loadedNugget = new LoadedNugget
-                    {
-                        PackageId = packageId,
-                        PackagePath = sourcePath,
-                        Assemblies = assemblies,
-                        LoadedAt = loadedAt,
-                        IsActive = isActive
-                    };
-
-                    // Discover INuggetPlugin instances from SharedContext assemblies
-                    var nuggetPlugins = DiscoverNuggetPluginsFromAssemblies(assemblies, nuggetId);
-                    loadedNugget.Plugins.AddRange(nuggetPlugins);
-
-                    // Update tracking
-                    foreach (var plugin in nuggetPlugins)
-                    {
-                        _loadedPlugins[plugin.Id] = plugin;
-                    }
-
-                    // Update definition as installed
-                    var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
-                    if (definition != null)
-                    {
-                        definition.Installed = true;
-                    }
-
-                    NuggetLoaded?.Invoke(this, loadedNugget);
-                }
+                return;
             }
+
+            var packageId = _packageToNuggetMapping.FirstOrDefault(kvp => kvp.Value == nuggetInfo.Id).Key ?? nuggetInfo.Name;
+            var loadedNugget = new LoadedNugget
+            {
+                PackageId = packageId,
+                PackagePath = nuggetInfo.SourcePath,
+                Assemblies = nuggetInfo.LoadedAssemblies,
+                LoadedAt = nuggetInfo.LoadedAt,
+                IsActive = nuggetInfo.IsActive,
+                Plugins = DiscoverNuggetPluginsFromAssemblies(nuggetInfo.LoadedAssemblies, nuggetInfo.Id)
+            };
+
+            foreach (var plugin in loadedNugget.Plugins)
+            {
+                _loadedPlugins[plugin.Id] = plugin;
+            }
+            var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
+            if (definition != null)
+            {
+                definition.Installed = true;
+            }
+
+            NuggetLoaded?.Invoke(this, loadedNugget);
         }
 
-        /// <summary>
-        /// Handles SharedContextManager nugget unloaded events
-        /// </summary>
-        private void OnSharedContextNuggetUnloaded(object sender, object eventArgs)
+        private void OnSharedContextNuggetUnloaded(object sender, INuggetEventArgs e)
         {
-            // Use reflection to access NuggetEventArgs properties
-            var nuggetInfoProp = eventArgs.GetType().GetProperty("NuggetInfo");
-            var nuggetInfo = nuggetInfoProp?.GetValue(eventArgs);
-            
-            if (nuggetInfo != null)
+            var nuggetInfo = e.NuggetInfo;
+            if (nuggetInfo == null || string.IsNullOrEmpty(nuggetInfo.Id))
             {
-                var idProp = nuggetInfo.GetType().GetProperty("Id");
-                var nameProp = nuggetInfo.GetType().GetProperty("Name");
-                var nuggetId = idProp?.GetValue(nuggetInfo)?.ToString();
-                var nuggetName = nameProp?.GetValue(nuggetInfo)?.ToString();
-
-                if (!string.IsNullOrEmpty(nuggetId))
-                {
-                    // Find corresponding package ID
-                    var packageId = _packageToNuggetMapping.FirstOrDefault(kvp => kvp.Value == nuggetId).Key;
-                    if (string.IsNullOrEmpty(packageId))
-                    {
-                        packageId = nuggetName; // Fallback to nugget name
-                    }
-
-                    // Remove plugins from tracking
-                    var pluginsToRemove = _loadedPlugins.Where(kvp => kvp.Value.Id.StartsWith(nuggetId)).ToList();
-                    foreach (var plugin in pluginsToRemove)
-                    {
-                        _loadedPlugins.Remove(plugin.Key);
-                    }
-
-                    // Clean up mapping
-                    _packageToNuggetMapping.Remove(packageId);
-
-                    // Update definition as not installed
-                    var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
-                    if (definition != null)
-                    {
-                        definition.Installed = false;
-                    }
-
-                    NuggetUnloaded?.Invoke(this, packageId);
-                }
+                return;
             }
+
+            var packageId = _packageToNuggetMapping.FirstOrDefault(kvp => kvp.Value == nuggetInfo.Id).Key ?? nuggetInfo.Name;
+            foreach (var key in _loadedPlugins.Where(kvp => kvp.Key.StartsWith(nuggetInfo.Id)).Select(kvp => kvp.Key).ToList())
+            {
+                _loadedPlugins.Remove(key);
+            }
+
+            _packageToNuggetMapping.Remove(packageId);
+            var definition = Definitions.FirstOrDefault(d => d.NuggetName == packageId);
+            if (definition != null)
+            {
+                definition.Installed = false;
+            }
+
+            NuggetUnloaded?.Invoke(this, packageId);
         }
 
-        /// <summary>
-        /// Discovers INuggetPlugin instances from assemblies using SharedContextManager
-        /// </summary>
         private List<INuggetPlugin> DiscoverNuggetPluginsFromAssemblies(List<Assembly> assemblies, string nuggetId)
         {
-            var nuggetPlugins = new List<INuggetPlugin>();
-
+            var plugins = new List<INuggetPlugin>();
             foreach (var assembly in assemblies)
             {
                 try
                 {
-                    var pluginTypes = assembly.GetTypes()
-                        .Where(type => typeof(INuggetPlugin).IsAssignableFrom(type))
-                        .Where(type => !type.IsInterface && !type.IsAbstract)
-                        .ToList();
-
-                    foreach (var pluginType in pluginTypes)
+                    foreach (var type in assembly.GetTypes().Where(t => typeof(INuggetPlugin).IsAssignableFrom(t) && !t.IsInterface && !t.IsAbstract))
                     {
                         try
                         {
-                            // Use SharedContextManager to create instance
-                            var createInstanceMethod = _sharedContextManager.GetType().GetMethod("CreateInstance", new[] { typeof(string), typeof(object[]) });
-                            var instance = createInstanceMethod?.Invoke(_sharedContextManager, new object[] { pluginType.FullName, new object[0] });
-                            var plugin = instance as INuggetPlugin;
-                            
-                            if (plugin != null)
+                            if (_sharedContextManager.CreateInstance(type.FullName, new object[0]) is INuggetPlugin plugin && plugin.Initialize())
                             {
-                                if (plugin.Initialize())
-                                {
-                                    plugin.Start();
-                                    nuggetPlugins.Add(plugin);
-                                }
+                                plugin.Start();
+                                plugins.Add(plugin);
                             }
                         }
                         catch (Exception ex)
                         {
-                            Console.WriteLine($"Failed to create nugget plugin instance {pluginType.FullName}: {ex.Message}");
+                            _logger.LogError($"Failed to create nugget plugin instance {type.FullName}: {ex.Message}");
                         }
                     }
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"Failed to scan assembly for nugget plugins {assembly.FullName}: {ex.Message}");
+                    _logger.LogError($"Failed to scan assembly for plugins {assembly.FullName}: {ex.Message}");
                 }
             }
-
-            return nuggetPlugins;
+            return plugins;
         }
         #endregion
     }
